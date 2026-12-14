@@ -9,6 +9,7 @@ import java.util.List;
  *  Basis emulator MicroEmulator 2.0.4 (LGPL). */
 public class MultiJ2ME {
     static final int MAX_TABS = 12;
+    static final int GAME_WIDTH = 450, GAME_HEIGHT = 312;
     static final File HOME = new File(System.getProperty("user.home"), ".multij2me");
     static final Properties CFG = new Properties();
     static final Process[] PROCS = new Process[MAX_TABS + 1];
@@ -26,8 +27,26 @@ public class MultiJ2ME {
         catch (Exception e) { return f; }
     }
 
+    /** Resolusi bawaan tiap tab 450x312: device Resizable jadi default di config MicroEmulator tab. */
+    static void ensureDeviceConfig(File tabHome) {
+        try {
+            File dir = new File(tabHome, ".microemulator"); dir.mkdirs();
+            File cfg = new File(dir, "config2.xml");
+            String devices = "<devices><device default=\"true\"><name>Resizable device</name>"
+                + "<descriptor>org/microemu/device/resizable/device.xml</descriptor>"
+                + "<rectangle><x>0</x><y>0</y><width>" + GAME_WIDTH + "</width><height>" + GAME_HEIGHT
+                + "</height></rectangle></device></devices>";
+            String xml = cfg.exists() ? new String(Files.readAllBytes(cfg.toPath()), "UTF-8") : "";
+            if (xml.contains("<devices>")) xml = xml.replaceAll("(?s)<devices>.*?</devices>", devices);
+            else if (xml.contains("</config>")) xml = xml.replace("</config>", devices + "</config>");
+            else xml = "<config>" + devices + "</config>";
+            Files.write(cfg.toPath(), xml.getBytes("UTF-8"));
+        } catch (Exception ignored) {}
+    }
+
     static Process launchTab(int tab, String jarPath) throws Exception {
         File tabHome = new File(HOME, "tab" + tab); tabHome.mkdirs();
+        ensureDeviceConfig(tabHome);
         List<String> cmd = new ArrayList<>(Arrays.asList(
             new File(System.getProperty("java.home"), "bin/java").getPath(),
             "-Duser.home=" + tabHome.getAbsolutePath()));
@@ -61,6 +80,7 @@ public class MultiJ2ME {
             System.out.println("MultiJ2ME Linux 1.0");
             System.out.println("microemulator.jar: " + emulatorJar().getAbsolutePath() + " exists=" + emulatorJar().exists());
             System.out.println("java: " + System.getProperty("java.version"));
+            System.out.println("resolusi bawaan: " + GAME_WIDTH + "x" + GAME_HEIGHT);
             if (args.length > 1) {
                 Process p = launchTab(1, args[1]);
                 Thread.sleep(8000);

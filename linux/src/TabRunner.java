@@ -1,21 +1,27 @@
 import java.awt.*;
+import java.awt.event.*;
 import java.awt.image.BufferedImage;
-import java.io.File;
+import java.io.*;
 import java.lang.reflect.*;
-import javax.imageio.ImageIO;
+import java.nio.file.*;
+import java.util.List;
+import javax.imageio.*;
+import javax.imageio.stream.ImageOutputStream;
 import javax.swing.*;
 
-/** Pembungkus proses tab: jalankan MicroEmulator, paksa tampilan game memenuhi
- *  jendela 450x312, tulis pratinjau live berkala, dan angkat jendela ke depan
- *  bila ada permintaan fokus dari grid. Hanya refleksi, tanpa dependensi compile. */
+/** Proses tab: MicroEmulator jalan tersembunyi (tanpa jendela sendiri).
+ *  Frame game ditulis berkala ke preview.jpg, input dari jendela utama
+ *  dibaca dari input.txt dan diteruskan ke canvas game. */
 public class TabRunner {
     static final int W = 450, H = 312;
     static File tabHome;
-    static long lastFocus, lastMinimize;
+    static long inputOffset;
+    static boolean scaled;
 
     public static void main(String[] args) throws Exception {
         final String jar = args[0];
         tabHome = new File(args[1]);
+        new File(tabHome, "input.txt").delete();
         Thread t = new Thread(new Runnable() {
             public void run() {
                 try {
@@ -31,12 +37,11 @@ public class TabRunner {
         });
         t.setDaemon(true); t.start();
         while (true) {
-            Thread.sleep(700);
+            Thread.sleep(150);
             try { tick(); } catch (Exception ignored) {}
         }
     }
 
-    /** Baca class MIDlet-1 dari manifest JAR agar game langsung jalan, bukan layar Launcher. */
     static String midletClass(String jar) {
         try {
             java.util.jar.JarFile jf = new java.util.jar.JarFile(jar);
@@ -66,7 +71,7 @@ public class TabRunner {
         return null;
     }
 
-    /** Paksa area gambar game = 450x312 penuh (bukan paintable bawaan 176x176 kecil). */
+    /** Area gambar game 450x312 penuh, lalu jendela emulator disembunyikan. */
     static void applyScale(final Frame f) throws Exception {
         Class<?> factory = Class.forName("org.microemu.device.DeviceFactory");
         Object device = factory.getMethod("getDevice").invoke(null);
@@ -80,62 +85,99 @@ public class TabRunner {
         }
         SwingUtilities.invokeAndWait(new Runnable() {
             public void run() {
-                f.pack();
-                Insets in = f.getInsets();
-                int menu = (f instanceof JFrame && ((JFrame) f).getJMenuBar() != null) ? ((JFrame) f).getJMenuBar().getHeight() : 0;
-                f.setSize(W + in.left + in.right, H + in.top + in.bottom + menu + 24);
+                f.setSize(W + 16, H + 64);
                 f.validate();
+                Component dev = deviceComponent(f);
+                if (dev != null) dev.setSize(W, H);
+                f.setVisible(false); // game hanya tampil di jendela MultiJ2ME
             }
         });
+        scaled = true;
     }
 
     static void capture(Frame f) throws Exception {
         final Component dev = deviceComponent(f);
-        if (dev == null || dev.getWidth() < 10) return;
+        if (dev == null) return;
         final BufferedImage img = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
         SwingUtilities.invokeAndWait(new Runnable() {
             public void run() {
+                if (dev.getWidth() != W || dev.getHeight() != H) dev.setSize(W, H);
                 Graphics2D g = img.createGraphics();
                 g.setColor(Color.BLACK); g.fillRect(0, 0, W, H);
-                double s = Math.min((double) W / dev.getWidth(), (double) H / dev.getHeight());
-                int dw = (int) (dev.getWidth() * s), dh = (int) (dev.getHeight() * s);
-                g.translate((W - dw) / 2, (H - dh) / 2); g.scale(s, s);
                 dev.paint(g); g.dispose();
             }
         });
-        File tmp = new File(tabHome, "preview.tmp.png");
-        ImageIO.write(img, "png", tmp);
-        File dst = new File(tabHome, "preview.png");
+        File tmp = new File(tabHome, "preview.tmp.jpg");
+        ImageWriter writer = ImageIO.getImageWritersByFormatName("jpg").next();
+        ImageWriteParam param = writer.getDefaultWriteParam();
+        param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+        param.setCompressionQuality(0.75f);
+        ImageOutputStream ios = ImageIO.createImageOutputStream(tmp);
+        writer.setOutput(ios);
+        writer.write(null, new IIOImage(img, null, null), param);
+        ios.close(); writer.dispose();
+        File dst = new File(tabHome, "preview.jpg");
         if (!tmp.renameTo(dst)) { dst.delete(); tmp.renameTo(dst); }
+    }
+
+    /** Input dari jendela utama: baris "K tipe keyCode keyChar" / "M tipe xFrac yFrac tombol klik". */
+    static void pollInput(final Frame f) throws Exception {
+        File in = new File(tabHome, "input.txt");
+        if (!in.exists() || in.length() <= inputOffset) return;
+        RandomAccessFile raf = new RandomAccessFile(in, "r");
+        raf.seek(inputOffset);
+        String line;
+        final java.util.List<String> lines = new java.util.ArrayList<String>();
+        while ((line = raf.readLine()) != null) lines.add(line);
+        inputOffset = raf.getFilePointer();
+        raf.close();
+        if (lines.isEmpty()) return;
+        SwingUtilities.invokeLater(new Runnable() {
+            public void run() {
+                Component dev = deviceComponent(f);
+                if (dev == null) return;
+                if (dev.getWidth() != W || dev.getHeight() != H) dev.setSize(W, H);
+                long now = System.currentTimeMillis();
+                for (String l : lines) {
+                    try {
+                        String[] p = l.trim().split("\\s+");
+                        if (p.length < 3) continue;
+                        if (p[0].equals("K")) {
+                            int type = Integer.parseInt(p[1]);
+                            int code = Integer.parseInt(p[2]);
+                            char ch = p.length > 3 ? (char) Integer.parseInt(p[3]) : KeyEvent.CHAR_UNDEFINED;
+                            dev.dispatchEvent(new KeyEvent(dev, type, now, 0, code, ch));
+                        } else if (p[0].equals("M")) {
+                            int type = Integer.parseInt(p[1]);
+                            int x = (int) (Double.parseDouble(p[2]) * W);
+                            int y = (int) (Double.parseDouble(p[3]) * H);
+                            int btn = p.length > 4 ? Integer.parseInt(p[4]) : 1;
+                            int clicks = p.length > 5 ? Integer.parseInt(p[5]) : 1;
+                            int mask = btn == 3 ? InputEvent.BUTTON3_DOWN_MASK : InputEvent.BUTTON1_DOWN_MASK;
+                            Component target = displayComponent((Container) dev);
+                            if (target == null) target = dev;
+                            Point off = SwingUtilities.convertPoint(dev, x, y, target);
+                            target.dispatchEvent(new MouseEvent(target, type, now, mask, off.x, off.y, clicks, false, btn));
+                        }
+                    } catch (Exception ignored) {}
+                }
+            }
+        });
+    }
+
+    static Component displayComponent(Container c) {
+        for (Component k : c.getComponents()) {
+            if (k.getClass().getName().endsWith("SwingDisplayComponent")) return k;
+            if (k instanceof Container) { Component r = displayComponent((Container) k); if (r != null) return r; }
+        }
+        return null;
     }
 
     static void tick() throws Exception {
         Frame f = gameFrame();
         if (f == null) return;
-        applyScale(f);
+        if (!scaled || f.isVisible()) applyScale(f);
+        pollInput(f);
         capture(f);
-        File min = new File(tabHome, "minimize.request");
-        if (min.exists() && min.lastModified() > lastMinimize && min.lastModified() > lastFocus) {
-            lastMinimize = min.lastModified();
-            final Frame fr = f;
-            SwingUtilities.invokeLater(new Runnable() {
-                public void run() { fr.setVisible(false); }
-            });
-        }
-        File req = new File(tabHome, "focus.request");
-        if (req.exists() && req.lastModified() > lastFocus) {
-            lastFocus = req.lastModified();
-            final Frame fr = f;
-            SwingUtilities.invokeLater(new Runnable() {
-                public void run() {
-                    fr.setVisible(true);
-                    fr.setExtendedState(Frame.NORMAL);
-                    fr.setAlwaysOnTop(true); fr.toFront(); fr.requestFocus();
-                    fr.setAlwaysOnTop(false);
-                    Component dev = deviceComponent(fr);
-                    if (dev != null) dev.requestFocusInWindow();
-                }
-            });
-        }
     }
 }

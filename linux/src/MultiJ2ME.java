@@ -16,9 +16,7 @@ public class MultiJ2ME {
     static final File HOME = new File(System.getProperty("user.home"), ".multij2me");
     static final Properties CFG = new Properties();
     static final Process[] PROCS = new Process[MAX_TABS + 1];
-    static JPanel cards; static JLabel stats; static boolean grid;
-    static final JLabel[] PREVIEWS = new JLabel[MAX_TABS + 1];
-    static final long[] PREVIEW_MTIME = new long[MAX_TABS + 1];
+    static JLabel stats; static boolean grid;
 
     static File cfgFile() { return new File(HOME, "config.properties"); }
     static void load() { try (InputStream in = new FileInputStream(cfgFile())) { CFG.load(in); } catch (Exception ignored) {} }
@@ -107,24 +105,94 @@ public class MultiJ2ME {
         SwingUtilities.invokeLater(MultiJ2ME::ui);
     }
 
+
+    static JFrame frame;
+    static JPanel center;
+    static int controlTab; // 0 = grid/daftar, >0 = kontrol penuh tab ini
+    static GamePanel controlPanel;
+    static final GamePanel[] GRID_PANELS = new GamePanel[MAX_TABS + 1];
+
+    /** Panel canvas game tertanam: menggambar frame tab, meneruskan mouse/keyboard. */
+    static class GamePanel extends JPanel {
+        final int tab; BufferedImage img; long mtime;
+        GamePanel(int tab, boolean control) {
+            this.tab = tab;
+            setBackground(Color.BLACK);
+            setFocusable(control);
+            setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            addMouseListener(new MouseAdapter() {
+                public void mousePressed(MouseEvent e) { requestFocusInWindow(); sendMouse(e); }
+                public void mouseReleased(MouseEvent e) { sendMouse(e); }
+                public void mouseClicked(MouseEvent e) {
+                    if (controlTab == 0) openControl(tab); else sendMouse(e);
+                }
+            });
+            addMouseMotionListener(new MouseMotionAdapter() {
+                public void mouseDragged(MouseEvent e) { if (controlTab == tab) sendMouse(e); }
+                public void mouseMoved(MouseEvent e) { if (controlTab == tab) sendMouse(e); }
+            });
+            addKeyListener(new KeyAdapter() {
+                public void keyPressed(KeyEvent e) { sendKey(e); }
+                public void keyReleased(KeyEvent e) { sendKey(e); }
+                public void keyTyped(KeyEvent e) { sendKey(e); }
+            });
+        }
+        void sendMouse(MouseEvent e) {
+            if (PROCS[tab] == null || !PROCS[tab].isAlive()) return;
+            double xf = getWidth() == 0 ? 0 : (double) e.getX() / getWidth();
+            double yf = getHeight() == 0 ? 0 : (double) e.getY() / getHeight();
+            sendInput(tab, "M " + e.getID() + " " + xf + " " + yf + " " + e.getButton() + " " + e.getClickCount());
+        }
+        void sendKey(KeyEvent e) {
+            if (PROCS[tab] == null || !PROCS[tab].isAlive()) return;
+            sendInput(tab, "K " + e.getID() + " " + e.getKeyCode() + " " + (int) e.getKeyChar());
+            e.consume();
+        }
+        void refresh() {
+            File f = new File(new File(HOME, "tab" + tab), "preview.jpg");
+            if (!f.exists() || f.lastModified() == mtime) return;
+            try {
+                BufferedImage bi = ImageIO.read(f);
+                if (bi != null) { img = bi; mtime = f.lastModified(); repaint(); }
+            } catch (Exception ignored) {}
+        }
+        protected void paintComponent(Graphics g) {
+            super.paintComponent(g);
+            if (img != null) g.drawImage(img, 0, 0, getWidth(), getHeight(), null);
+            else {
+                g.setColor(Color.WHITE);
+                g.drawString(PROCS[tab] != null && PROCS[tab].isAlive() ? "memuat…" : "klik untuk jalankan", 12, 24);
+            }
+        }
+    }
+
+    static void sendInput(int tab, String line) {
+        try {
+            File dir = new File(HOME, "tab" + tab); dir.mkdirs();
+            Files.write(new File(dir, "input.txt").toPath(), (line + "\n").getBytes("UTF-8"),
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Exception ignored) {}
+    }
+
     static void ui() {
-        JFrame f = new JFrame("MultiJ2ME — Multitask J2ME (Linux)");
-        f.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        f.setSize(900, 640);
+        frame = new JFrame("MultiJ2ME — Multitask J2ME (Linux)");
+        frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        frame.setSize(980, 760);
         JPanel root = new JPanel(new BorderLayout());
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT));
         stats = new JLabel("RAM/CPU: ...");
-        JButton mode = new JButton("Mode: Daftar");
-        mode.addActionListener(e -> { grid = !grid; mode.setText("Mode: " + (grid ? "Kotak" : "Daftar"));
-            if (grid) minimizeTabs(); rebuild(); });
+        JButton mode = new JButton("Mode: Kotak");
+        grid = true;
+        mode.addActionListener(e -> { grid = !grid; controlTab = 0;
+            mode.setText("Mode: " + (grid ? "Kotak" : "Daftar")); rebuild(); });
         JButton catalog = new JButton("Katalog / Pasang JAR");
         catalog.addActionListener(e -> {
             File dir = new File(HOME, "games"); dir.mkdirs();
-            JOptionPane.showMessageDialog(f, "Taruh file .jar game di:\n" + dir.getAbsolutePath() +
+            JOptionPane.showMessageDialog(frame, "Taruh file .jar game di:\n" + dir.getAbsolutePath() +
                 "\nlalu Tambah game di tab kosong.", "Katalog lokal", JOptionPane.INFORMATION_MESSAGE);
         });
         JButton proxy = new JButton("Proxy");
-        proxy.addActionListener(e -> proxyDialog(f));
+        proxy.addActionListener(e -> proxyDialog(frame));
         JButton sleep = new JButton("Tidur: OFF");
         sleep.addActionListener(e -> {
             boolean on = sleep.getText().endsWith("OFF");
@@ -133,121 +201,110 @@ public class MultiJ2ME {
         });
         bar.add(mode); bar.add(catalog); bar.add(proxy); bar.add(sleep); bar.add(stats);
         root.add(bar, BorderLayout.NORTH);
-        cards = new JPanel();
-        root.add(new JScrollPane(cards), BorderLayout.CENTER);
-        f.setContentPane(root); f.setVisible(true);
+        center = new JPanel(new BorderLayout());
+        root.add(center, BorderLayout.CENTER);
+        frame.setContentPane(root); frame.setVisible(true);
         rebuild();
+        if (Boolean.getBoolean("multij2me.autostart")) {
+            for (int t = 1; t <= MAX_TABS; t++) {
+                String path = CFG.getProperty("tab_path_" + t);
+                if (path != null) try { PROCS[t] = launchTab(t, path); } catch (Exception ignored) {}
+            }
+            rebuild();
+        }
         new javax.swing.Timer(2000, e -> updateStats()).start();
-        new javax.swing.Timer(1000, e -> refreshPreviews()).start();
+        new javax.swing.Timer(250, e -> refreshFrames()).start();
+    }
+
+    static void refreshFrames() {
+        if (controlPanel != null) controlPanel.refresh();
+        for (int t = 1; t <= MAX_TABS; t++) if (GRID_PANELS[t] != null) GRID_PANELS[t].refresh();
+    }
+
+    static void openControl(int tab) {
+        String path = CFG.getProperty("tab_path_" + tab);
+        if (path == null) { pickGame(tab); return; }
+        try {
+            if (PROCS[tab] == null || !PROCS[tab].isAlive()) PROCS[tab] = launchTab(tab, path);
+        } catch (Exception ex) { JOptionPane.showMessageDialog(center, ex.toString()); return; }
+        controlTab = tab;
+        rebuild();
+        if (controlPanel != null) controlPanel.requestFocusInWindow();
     }
 
     static void rebuild() {
-        cards.removeAll();
-        cards.setLayout(grid ? new GridLayout(0, 3, 8, 8) : new BoxLayout(cards, BoxLayout.Y_AXIS));
-        for (int tab = 1; tab <= MAX_TABS; tab++) {
-            final int t = tab;
+        center.removeAll();
+        controlPanel = null;
+        for (int t = 1; t <= MAX_TABS; t++) GRID_PANELS[t] = null;
+        if (controlTab > 0) {
+            final int t = controlTab;
             String name = CFG.getProperty("tab_name_" + t);
-            String path = CFG.getProperty("tab_path_" + t);
-            JPanel card = new JPanel(new BorderLayout());
-            card.setBorder(BorderFactory.createTitledBorder("Tab " + t));
-            boolean alive = PROCS[t] != null && PROCS[t].isAlive();
-            if (grid && name != null) {
-                JLabel prev = new JLabel(alive ? "memuat pratinjau…" : "berhenti — klik untuk jalankan", SwingConstants.CENTER);
-                prev.setPreferredSize(new Dimension(280, 194));
-                prev.setOpaque(true); prev.setBackground(Color.BLACK); prev.setForeground(Color.WHITE);
-                prev.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-                prev.setToolTipText("Klik untuk perbesar / kontrol tab " + t);
-                prev.addMouseListener(new MouseAdapter() {
-                    public void mouseClicked(MouseEvent e) { focusTab(t, path); }
-                });
-                PREVIEWS[t] = prev; PREVIEW_MTIME[t] = 0;
-                card.add(prev, BorderLayout.CENTER);
-                card.add(new JLabel(name + (alive ? "  ● berjalan" : "  ○ berhenti")), BorderLayout.NORTH);
-            } else {
-                PREVIEWS[t] = null;
-                card.add(new JLabel(name == null ? "kosong" : name + (alive ? "  ● berjalan" : "  ○ berhenti")), BorderLayout.CENTER);
+            JPanel top = new JPanel(new FlowLayout(FlowLayout.LEFT));
+            JButton back = new JButton("← Semua tab");
+            back.addActionListener(e -> { controlTab = 0; rebuild(); });
+            JButton stop = new JButton("Tutup tab");
+            stop.addActionListener(e -> { if (PROCS[t] != null) PROCS[t].destroy(); controlTab = 0; rebuild(); });
+            top.add(back); top.add(new JLabel("Tab " + t + " — " + name)); top.add(stop);
+            top.add(new JLabel("klik canvas lalu pakai keyboard/mouse"));
+            center.add(top, BorderLayout.NORTH);
+            controlPanel = new GamePanel(t, true);
+            controlPanel.setPreferredSize(new Dimension(GAME_WIDTH * 2, GAME_HEIGHT * 2));
+            JPanel wrap = new JPanel(new GridBagLayout());
+            wrap.add(controlPanel);
+            center.add(new JScrollPane(wrap), BorderLayout.CENTER);
+        } else {
+            JPanel cards = new JPanel(grid ? new GridLayout(0, 2, 8, 8) : new GridLayout(0, 1, 4, 4));
+            for (int tab = 1; tab <= MAX_TABS; tab++) {
+                final int t = tab;
+                String name = CFG.getProperty("tab_name_" + t);
+                String path = CFG.getProperty("tab_path_" + t);
+                boolean alive = PROCS[t] != null && PROCS[t].isAlive();
+                JPanel card = new JPanel(new BorderLayout());
+                card.setBorder(BorderFactory.createTitledBorder("Tab " + t + (name == null ? "" : " — " + name)
+                    + (alive ? "  ● berjalan" : "")));
+                if (grid && name != null) {
+                    GamePanel gp = new GamePanel(t, false);
+                    gp.setPreferredSize(new Dimension(450, 312));
+                    GRID_PANELS[t] = gp;
+                    card.add(gp, BorderLayout.CENTER);
+                } else {
+                    card.add(new JLabel(name == null ? "kosong" : name + (alive ? "  ● berjalan" : "  ○ berhenti")),
+                        BorderLayout.CENTER);
+                }
+                JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT));
+                if (name == null) {
+                    JButton add = new JButton("+ Tambah game");
+                    add.addActionListener(e -> pickGame(t));
+                    row.add(add);
+                } else {
+                    JButton open = new JButton(alive ? "Kontrol" : "Jalankan");
+                    open.addActionListener(e -> openControl(t));
+                    JButton stop = new JButton("Tutup tab");
+                    stop.setEnabled(alive);
+                    stop.addActionListener(e -> { if (PROCS[t] != null) PROCS[t].destroy(); rebuild(); });
+                    JButton del = new JButton("Hapus");
+                    del.addActionListener(e -> { CFG.remove("tab_name_" + t); CFG.remove("tab_path_" + t); save(); rebuild(); });
+                    row.add(open); row.add(stop); row.add(del);
+                }
+                card.add(row, BorderLayout.SOUTH);
+                cards.add(card);
             }
-            JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT));
-            if (name == null) {
-                JButton add = new JButton("+ Tambah game");
-                add.addActionListener(e -> pickGame(t));
-                row.add(add);
-            } else {
-                JButton open = new JButton(alive ? "Tab berjalan" : "Jalankan");
-                open.setEnabled(!alive);
-                open.addActionListener(e -> {
-                    try { PROCS[t] = launchTab(t, path); } catch (Exception ex) {
-                        JOptionPane.showMessageDialog(cards, ex.toString()); }
-                    rebuild();
-                });
-                JButton stop = new JButton("Tutup tab");
-                stop.setEnabled(alive);
-                stop.addActionListener(e -> { if (PROCS[t] != null) PROCS[t].destroy(); rebuild(); });
-                JButton del = new JButton("Hapus");
-                del.addActionListener(e -> { CFG.remove("tab_name_" + t); CFG.remove("tab_path_" + t); save(); rebuild(); });
-                row.add(open); row.add(stop); row.add(del);
-            }
-            card.add(row, BorderLayout.SOUTH);
-            cards.add(card);
+            center.add(new JScrollPane(cards), BorderLayout.CENTER);
         }
-        cards.revalidate(); cards.repaint();
-    }
-
-    /** Masuk mode kotak: minimize jendela game agar pratinjau grid terlihat semua. */
-    static void minimizeTabs() {
-        for (int t = 1; t <= MAX_TABS; t++) {
-            if (PROCS[t] == null || !PROCS[t].isAlive()) continue;
-            try {
-                File req = new File(new File(HOME, "tab" + t), "minimize.request");
-                req.getParentFile().mkdirs();
-                Files.write(req.toPath(), String.valueOf(System.currentTimeMillis()).getBytes("UTF-8"));
-                req.setLastModified(System.currentTimeMillis());
-            } catch (Exception ignored) {}
-        }
-    }
-
-    /** Klik pratinjau grid: jalankan bila berhenti, lalu angkat jendela game ke depan untuk kontrol. */
-    static void focusTab(int tab, String path) {
-        try {
-            if (PROCS[tab] == null || !PROCS[tab].isAlive()) PROCS[tab] = launchTab(tab, path);
-            File req = new File(new File(HOME, "tab" + tab), "focus.request");
-            req.getParentFile().mkdirs();
-            Files.write(req.toPath(), String.valueOf(System.currentTimeMillis()).getBytes("UTF-8"));
-            req.setLastModified(System.currentTimeMillis());
-        } catch (Exception ex) { JOptionPane.showMessageDialog(cards, ex.toString()); }
-        rebuild();
-    }
-
-    /** Perbarui pratinjau live grid dari preview.png tiap tab yang berjalan. */
-    static void refreshPreviews() {
-        if (!grid) return;
-        for (int t = 1; t <= MAX_TABS; t++) {
-            JLabel prev = PREVIEWS[t];
-            if (prev == null) continue;
-            File img = new File(new File(HOME, "tab" + t), "preview.png");
-            if (!img.exists() || img.lastModified() == PREVIEW_MTIME[t]) continue;
-            try {
-                BufferedImage bi = ImageIO.read(img);
-                if (bi == null) continue;
-                PREVIEW_MTIME[t] = img.lastModified();
-                prev.setText(null);
-                prev.setIcon(new ImageIcon(bi.getScaledInstance(280, 194, Image.SCALE_SMOOTH)));
-            } catch (Exception ignored) {}
-        }
+        center.revalidate(); center.repaint();
+        refreshFrames();
     }
 
     static void pickGame(int tab) {
         File dir = new File(HOME, "games"); dir.mkdirs();
         JFileChooser fc = new JFileChooser(dir);
         fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("MIDlet JAR", "jar", "jad"));
-        if (fc.showOpenDialog(cards) == JFileChooser.APPROVE_OPTION) {
+        if (fc.showOpenDialog(center) == JFileChooser.APPROVE_OPTION) {
             File jar = fc.getSelectedFile();
             CFG.setProperty("tab_name_" + tab, jar.getName());
             CFG.setProperty("tab_path_" + tab, jar.getAbsolutePath());
             save();
-            try { PROCS[tab] = launchTab(tab, jar.getAbsolutePath()); } catch (Exception ex) {
-                JOptionPane.showMessageDialog(cards, ex.toString()); }
-            rebuild();
+            openControl(tab);
         }
     }
 

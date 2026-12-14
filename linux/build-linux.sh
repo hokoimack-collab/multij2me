@@ -1,0 +1,15 @@
+#!/bin/bash
+set -e
+cd "$(dirname "$0")/.."
+mkdir -p dist/MultiJ2ME-linux/classes
+javac -encoding UTF-8 -d dist/MultiJ2ME-linux/classes linux/src/MultiJ2ME.java
+cp linux/microemulator.jar dist/MultiJ2ME-linux/
+cp linux/README-linux.txt dist/MultiJ2ME-linux/ 2>/dev/null || true
+cat > dist/MultiJ2ME-linux/run.sh <<'EOS'
+#!/bin/bash
+DIR="$(cd "$(dirname "$0")" && pwd)"
+exec java -Dmultij2me.emulator="$DIR/microemulator.jar" -cp "$DIR/classes" MultiJ2ME "$@"
+EOS
+chmod +x dist/MultiJ2ME-linux/run.sh
+tar czf dist/MultiJ2ME-linux.tar.gz -C dist MultiJ2ME-linux
+ls -la dist/MultiJ2ME-linux.tar.gz

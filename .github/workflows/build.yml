@@ -1,0 +1,47 @@
+name: Build MultiJ2ME
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;22.1.7171670"
+      - name: Dummy keystore (debug build)
+        run: |
+          keytool -genkeypair -keystore release.jks -alias multij2me -keyalg RSA -keysize 2048 -validity 10000 -storepass multij2me -keypass multij2me -dname "CN=MultiJ2ME"
+          printf 'storeFile=../release.jks\nstorePassword=multij2me\nkeyAlias=multij2me\nkeyPassword=multij2me\n' > keystore.properties
+      - name: Build APK
+        run: ./gradlew assembleOpenDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultiJ2ME-apk
+          path: app/build/outputs/apk/open/debug/*.apk
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build Linux tar.gz
+        run: bash linux/build-linux.sh
+      - name: Smoke test
+        run: |
+          tar xzf dist/MultiJ2ME-linux.tar.gz -C /tmp
+          /tmp/MultiJ2ME-linux/run.sh --smoke
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MultiJ2ME-linux
+          path: dist/MultiJ2ME-linux.tar.gz

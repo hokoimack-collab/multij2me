@@ -2,7 +2,7 @@
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p dist/MultiJ2ME-linux/classes
-javac -encoding UTF-8 -d dist/MultiJ2ME-linux/classes linux/src/MultiJ2ME.java
+javac -encoding UTF-8 -source 8 -target 8 -d dist/MultiJ2ME-linux/classes linux/src/MultiJ2ME.java
 cp linux/microemulator.jar dist/MultiJ2ME-linux/
 cp linux/README-linux.txt dist/MultiJ2ME-linux/ 2>/dev/null || true
 cat > dist/MultiJ2ME-linux/run.sh <<'EOS'

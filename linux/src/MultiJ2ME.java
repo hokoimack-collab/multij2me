@@ -1,5 +1,8 @@
 import javax.swing.*;
 import java.awt.*;
+import java.awt.event.*;
+import java.awt.image.BufferedImage;
+import javax.imageio.ImageIO;
 import java.io.*;
 import java.nio.file.*;
 import java.util.*;
@@ -14,6 +17,8 @@ public class MultiJ2ME {
     static final Properties CFG = new Properties();
     static final Process[] PROCS = new Process[MAX_TABS + 1];
     static JPanel cards; static JLabel stats; static boolean grid;
+    static final JLabel[] PREVIEWS = new JLabel[MAX_TABS + 1];
+    static final long[] PREVIEW_MTIME = new long[MAX_TABS + 1];
 
     static File cfgFile() { return new File(HOME, "config.properties"); }
     static void load() { try (InputStream in = new FileInputStream(cfgFile())) { CFG.load(in); } catch (Exception ignored) {} }
@@ -28,7 +33,7 @@ public class MultiJ2ME {
     }
 
     /** Resolusi bawaan tiap tab 450x312: device Resizable jadi default di config MicroEmulator tab. */
-    static void ensureDeviceConfig(File tabHome) {
+    static void ensureDeviceConfig(File tabHome, int tab) {
         try {
             File dir = new File(tabHome, ".microemulator"); dir.mkdirs();
             File cfg = new File(dir, "config2.xml");
@@ -37,16 +42,20 @@ public class MultiJ2ME {
                 + "<rectangle><x>0</x><y>0</y><width>" + GAME_WIDTH + "</width><height>" + GAME_HEIGHT
                 + "</height></rectangle></device></devices>";
             String xml = cfg.exists() ? new String(Files.readAllBytes(cfg.toPath()), "UTF-8") : "";
+            String windows = "<windows><main onstart=\"true\"><x>" + (40 + tab * 30) + "</x><y>" + (40 + tab * 24) + "</y><width>" + GAME_WIDTH
+                + "</width><height>" + GAME_HEIGHT + "</height></main></windows>";
             if (xml.contains("<devices>")) xml = xml.replaceAll("(?s)<devices>.*?</devices>", devices);
             else if (xml.contains("</config>")) xml = xml.replace("</config>", devices + "</config>");
             else xml = "<config>" + devices + "</config>";
+            if (xml.contains("<windows>")) xml = xml.replaceAll("(?s)<windows>.*?</windows>", windows);
+            else xml = xml.replace("</config>", windows + "</config>");
             Files.write(cfg.toPath(), xml.getBytes("UTF-8"));
         } catch (Exception ignored) {}
     }
 
     static Process launchTab(int tab, String jarPath) throws Exception {
         File tabHome = new File(HOME, "tab" + tab); tabHome.mkdirs();
-        ensureDeviceConfig(tabHome);
+        ensureDeviceConfig(tabHome, tab);
         List<String> cmd = new ArrayList<>(Arrays.asList(
             new File(System.getProperty("java.home"), "bin/java").getPath(),
             "-Duser.home=" + tabHome.getAbsolutePath()));
@@ -56,7 +65,9 @@ public class MultiJ2ME {
             String pp = CFG.getProperty("proxy_port", "");
             if (!pp.isEmpty()) { cmd.add("-Dhttp.proxyPort=" + pp); cmd.add("-Dhttps.proxyPort=" + pp); }
         }
-        cmd.add("-jar"); cmd.add(emulatorJar().getAbsolutePath()); cmd.add(jarPath);
+        String cp = System.getProperty("java.class.path") + File.pathSeparator + emulatorJar().getAbsolutePath();
+        cmd.add("-cp"); cmd.add(cp); cmd.add("TabRunner");
+        cmd.add(jarPath); cmd.add(tabHome.getAbsolutePath());
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         pb.redirectOutput(new File(tabHome, "log.txt"));
@@ -104,7 +115,8 @@ public class MultiJ2ME {
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT));
         stats = new JLabel("RAM/CPU: ...");
         JButton mode = new JButton("Mode: Daftar");
-        mode.addActionListener(e -> { grid = !grid; mode.setText("Mode: " + (grid ? "Kotak" : "Daftar")); rebuild(); });
+        mode.addActionListener(e -> { grid = !grid; mode.setText("Mode: " + (grid ? "Kotak" : "Daftar"));
+            if (grid) minimizeTabs(); rebuild(); });
         JButton catalog = new JButton("Katalog / Pasang JAR");
         catalog.addActionListener(e -> {
             File dir = new File(HOME, "games"); dir.mkdirs();
@@ -126,6 +138,7 @@ public class MultiJ2ME {
         f.setContentPane(root); f.setVisible(true);
         rebuild();
         new javax.swing.Timer(2000, e -> updateStats()).start();
+        new javax.swing.Timer(1000, e -> refreshPreviews()).start();
     }
 
     static void rebuild() {
@@ -138,7 +151,22 @@ public class MultiJ2ME {
             JPanel card = new JPanel(new BorderLayout());
             card.setBorder(BorderFactory.createTitledBorder("Tab " + t));
             boolean alive = PROCS[t] != null && PROCS[t].isAlive();
-            card.add(new JLabel(name == null ? "kosong" : name + (alive ? "  ● berjalan" : "  ○ berhenti")), BorderLayout.CENTER);
+            if (grid && name != null) {
+                JLabel prev = new JLabel(alive ? "memuat pratinjau…" : "berhenti — klik untuk jalankan", SwingConstants.CENTER);
+                prev.setPreferredSize(new Dimension(280, 194));
+                prev.setOpaque(true); prev.setBackground(Color.BLACK); prev.setForeground(Color.WHITE);
+                prev.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                prev.setToolTipText("Klik untuk perbesar / kontrol tab " + t);
+                prev.addMouseListener(new MouseAdapter() {
+                    public void mouseClicked(MouseEvent e) { focusTab(t, path); }
+                });
+                PREVIEWS[t] = prev; PREVIEW_MTIME[t] = 0;
+                card.add(prev, BorderLayout.CENTER);
+                card.add(new JLabel(name + (alive ? "  ● berjalan" : "  ○ berhenti")), BorderLayout.NORTH);
+            } else {
+                PREVIEWS[t] = null;
+                card.add(new JLabel(name == null ? "kosong" : name + (alive ? "  ● berjalan" : "  ○ berhenti")), BorderLayout.CENTER);
+            }
             JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT));
             if (name == null) {
                 JButton add = new JButton("+ Tambah game");
@@ -163,6 +191,49 @@ public class MultiJ2ME {
             cards.add(card);
         }
         cards.revalidate(); cards.repaint();
+    }
+
+    /** Masuk mode kotak: minimize jendela game agar pratinjau grid terlihat semua. */
+    static void minimizeTabs() {
+        for (int t = 1; t <= MAX_TABS; t++) {
+            if (PROCS[t] == null || !PROCS[t].isAlive()) continue;
+            try {
+                File req = new File(new File(HOME, "tab" + t), "minimize.request");
+                req.getParentFile().mkdirs();
+                Files.write(req.toPath(), String.valueOf(System.currentTimeMillis()).getBytes("UTF-8"));
+                req.setLastModified(System.currentTimeMillis());
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /** Klik pratinjau grid: jalankan bila berhenti, lalu angkat jendela game ke depan untuk kontrol. */
+    static void focusTab(int tab, String path) {
+        try {
+            if (PROCS[tab] == null || !PROCS[tab].isAlive()) PROCS[tab] = launchTab(tab, path);
+            File req = new File(new File(HOME, "tab" + tab), "focus.request");
+            req.getParentFile().mkdirs();
+            Files.write(req.toPath(), String.valueOf(System.currentTimeMillis()).getBytes("UTF-8"));
+            req.setLastModified(System.currentTimeMillis());
+        } catch (Exception ex) { JOptionPane.showMessageDialog(cards, ex.toString()); }
+        rebuild();
+    }
+
+    /** Perbarui pratinjau live grid dari preview.png tiap tab yang berjalan. */
+    static void refreshPreviews() {
+        if (!grid) return;
+        for (int t = 1; t <= MAX_TABS; t++) {
+            JLabel prev = PREVIEWS[t];
+            if (prev == null) continue;
+            File img = new File(new File(HOME, "tab" + t), "preview.png");
+            if (!img.exists() || img.lastModified() == PREVIEW_MTIME[t]) continue;
+            try {
+                BufferedImage bi = ImageIO.read(img);
+                if (bi == null) continue;
+                PREVIEW_MTIME[t] = img.lastModified();
+                prev.setText(null);
+                prev.setIcon(new ImageIcon(bi.getScaledInstance(280, 194, Image.SCALE_SMOOTH)));
+            } catch (Exception ignored) {}
+        }
     }
 
     static void pickGame(int tab) {

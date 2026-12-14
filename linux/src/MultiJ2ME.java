@@ -44,9 +44,15 @@ public class MultiJ2ME {
         return pb.start();
     }
 
+    static long pidOf(Process p) {
+        try { return (Long) Process.class.getMethod("pid").invoke(p); } catch (Exception e) {}
+        try { java.lang.reflect.Field f = p.getClass().getDeclaredField("pid"); f.setAccessible(true); return f.getInt(p); }
+        catch (Exception e) { return -1; }
+    }
+
     static void signal(Process p, String sig) {
         if (p == null || !p.isAlive()) return;
-        try { new ProcessBuilder("kill", "-" + sig, String.valueOf(p.pid())).start().waitFor(); } catch (Exception ignored) {}
+        try { new ProcessBuilder("kill", "-" + sig, String.valueOf(pidOf(p))).start().waitFor(); } catch (Exception ignored) {}
     }
 
     public static void main(String[] args) throws Exception {
@@ -58,7 +64,7 @@ public class MultiJ2ME {
             if (args.length > 1) {
                 Process p = launchTab(1, args[1]);
                 Thread.sleep(8000);
-                System.out.println("tab1 process alive=" + p.isAlive() + " pid=" + p.pid());
+                System.out.println("tab1 process alive=" + p.isAlive() + " pid=" + pidOf(p));
                 signal(p, "STOP"); Thread.sleep(300);
                 System.out.println("sleep(SIGSTOP) sent, alive=" + p.isAlive());
                 signal(p, "CONT"); p.destroy(); 
@@ -170,14 +176,14 @@ public class MultiJ2ME {
     static long[] lastCpu;
     static void updateStats() {
         try {
-            String mem = Files.readString(Path.of("/proc/meminfo"));
+            String mem = new String(Files.readAllBytes(Paths.get("/proc/meminfo")), "UTF-8");
             long total = 0, avail = 0;
             for (String line : mem.split("\n")) {
                 if (line.startsWith("MemTotal:")) total = Long.parseLong(line.replaceAll("\\D+", ""));
                 if (line.startsWith("MemAvailable:")) avail = Long.parseLong(line.replaceAll("\\D+", ""));
             }
             String cpu = "?";
-            String[] p = Files.readString(Path.of("/proc/stat")).split("\n")[0].trim().split("\\s+");
+            String[] p = new String(Files.readAllBytes(Paths.get("/proc/stat")), "UTF-8").split("\n")[0].trim().split("\\s+");
             long idle = Long.parseLong(p[4]), tot = 0;
             for (int i = 1; i < p.length; i++) tot += Long.parseLong(p[i]);
             if (lastCpu != null && tot > lastCpu[0])

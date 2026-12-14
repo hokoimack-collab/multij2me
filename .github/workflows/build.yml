@@ -14,9 +14,8 @@ jobs:
           java-version: '17'
       - name: Install SDK packages
         run: |
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;22.1.7171670"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" "ndk;22.1.7171670"
       - name: Dummy keystore (debug build)
         run: |
           keytool -genkeypair -keystore release.jks -alias multij2me -keyalg RSA -keysize 2048 -validity 10000 -storepass multij2me -keypass multij2me -dname "CN=MultiJ2ME"

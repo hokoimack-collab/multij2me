@@ -17,10 +17,13 @@ public class TabRunner {
     static File tabHome;
     static long inputOffset;
     static boolean scaled;
+    static String sessionToken; static long parentPid = -1;
 
     public static void main(String[] args) throws Exception {
         final String jar = args[0];
         tabHome = new File(args[1]);
+        if (args.length > 2) sessionToken = args[2];
+        if (args.length > 3) try { parentPid = Long.parseLong(args[3]); } catch (Exception ignored) {}
         new File(tabHome, "input.txt").delete();
         Thread t = new Thread(new Runnable() {
             public void run() {
@@ -38,8 +41,30 @@ public class TabRunner {
         t.setDaemon(true); t.start();
         while (true) {
             Thread.sleep(150);
+            if (!sessionValid()) System.exit(0); // induk mati / sesi diganti: jangan jadi proses sisa
             try { tick(); } catch (Exception ignored) {}
         }
+    }
+
+
+    /** Sesi valid hanya bila proses induk MultiJ2ME masih hidup dan token
+     *  sesi di folder tab masih token sesi ini. */
+    static boolean sessionValid() {
+        try {
+            if (sessionToken != null) {
+                File f = new File(tabHome, "session.id");
+                if (!f.exists()) return false;
+                String cur = new String(Files.readAllBytes(f.toPath()), "UTF-8").trim();
+                if (!cur.equals(sessionToken)) return false;
+            }
+            if (parentPid > 0 && new File("/proc").exists()) {
+                File cf = new File("/proc/" + parentPid + "/cmdline");
+                if (!cf.exists()) return false;
+                String cmd = new String(Files.readAllBytes(cf.toPath()), "UTF-8");
+                if (!cmd.contains("MultiJ2ME")) return false;
+            }
+        } catch (Exception ignored) {}
+        return true;
     }
 
     static String midletClass(String jar) {

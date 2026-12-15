@@ -5,6 +5,8 @@ import java.awt.image.BufferedImage;
 import javax.imageio.ImageIO;
 import java.io.*;
 import java.nio.file.*;
+import java.nio.channels.*;
+import java.lang.management.ManagementFactory;
 import java.util.*;
 import java.util.List;
 
@@ -17,6 +19,8 @@ public class MultiJ2ME {
     static final Properties CFG = new Properties();
     static final Process[] PROCS = new Process[MAX_TABS + 1];
     static JLabel stats; static boolean grid;
+    static volatile boolean shuttingDown;
+    static FileChannel lockChannel; static FileLock instanceLock;
 
     static File cfgFile() { return new File(HOME, "config.properties"); }
     static void load() { try (InputStream in = new FileInputStream(cfgFile())) { CFG.load(in); } catch (Exception ignored) {} }
@@ -51,9 +55,102 @@ public class MultiJ2ME {
         } catch (Exception ignored) {}
     }
 
+
+    static long ownPid() {
+        try { return Long.parseLong(ManagementFactory.getRuntimeMXBean().getName().split("@")[0]); }
+        catch (Exception e) { return -1; }
+    }
+    static String cmdline(long pid) {
+        try { return new String(Files.readAllBytes(Paths.get("/proc/" + pid + "/cmdline")), "UTF-8").replace('\0', ' '); }
+        catch (Exception e) { return ""; }
+    }
+    static boolean isOurTabRunner(String cmd, File tabHome) {
+        return cmd.contains("TabRunner") && cmd.contains(tabHome.getAbsolutePath());
+    }
+    /** Matikan proses tab lama (sisa sesi sebelumnya) agar tidak menabrak sesi baru. */
+    static void killPid(long pid, File tabHome) {
+        if (pid <= 0 || pid == ownPid() || !isOurTabRunner(cmdline(pid), tabHome)) return;
+        try {
+            new ProcessBuilder("kill", "-CONT", String.valueOf(pid)).start().waitFor();
+            new ProcessBuilder("kill", "-TERM", String.valueOf(pid)).start().waitFor();
+            for (int i = 0; i < 30 && isOurTabRunner(cmdline(pid), tabHome); i++) Thread.sleep(100);
+            if (isOurTabRunner(cmdline(pid), tabHome)) {
+                new ProcessBuilder("kill", "-KILL", String.valueOf(pid)).start().waitFor();
+                for (int i = 0; i < 20 && isOurTabRunner(cmdline(pid), tabHome); i++) Thread.sleep(100);
+            }
+        } catch (Exception ignored) {}
+    }
+    static void cleanupStaleTab(int tab) {
+        File tabHome = new File(HOME, "tab" + tab);
+        long keep = PROCS[tab] != null && PROCS[tab].isAlive() ? pidOf(PROCS[tab]) : -1;
+        File[] procs = new File("/proc").listFiles();
+        if (procs != null) for (File f : procs) {
+            if (!f.getName().matches("\\d+")) continue;
+            long pid = Long.parseLong(f.getName());
+            if (pid != keep && isOurTabRunner(cmdline(pid), tabHome)) killPid(pid, tabHome);
+        }
+        try {
+            File pf = new File(tabHome, "tabrunner.pid");
+            if (pf.exists()) {
+                long pid = Long.parseLong(new String(Files.readAllBytes(pf.toPath()), "UTF-8").trim());
+                if (pid != keep) killPid(pid, tabHome);
+                pf.delete();
+            }
+        } catch (Exception ignored) {}
+    }
+    static void cleanupStaleTabs() { for (int t = 1; t <= MAX_TABS; t++) cleanupStaleTab(t); }
+    static void stopProcess(Process p) {
+        if (p == null || !p.isAlive()) return;
+        signal(p, "CONT"); // tab tidur (SIGSTOP) harus dibangunkan agar SIGTERM bekerja
+        p.destroy();
+        try { if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) { p.destroyForcibly(); p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS); } }
+        catch (Exception ignored) {}
+    }
+    static void stopTab(int tab) {
+        // Hapus token sesi dulu: proses tab yang lolos akan keluar sendiri.
+        new File(new File(HOME, "tab" + tab), "session.id").delete();
+        Process p = PROCS[tab]; PROCS[tab] = null;
+        stopProcess(p);
+        cleanupStaleTab(tab);
+    }
+    /** Tutup software = matikan semua proses tab, tidak ada sisa. */
+    static synchronized void shutdownAll() {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        for (int t = 1; t <= MAX_TABS; t++) {
+            new File(new File(HOME, "tab" + t), "session.id").delete();
+            if (PROCS[t] != null && PROCS[t].isAlive()) { signal(PROCS[t], "CONT"); PROCS[t].destroy(); }
+        }
+        long deadline = System.currentTimeMillis() + 4000;
+        for (int t = 1; t <= MAX_TABS; t++) {
+            Process p = PROCS[t]; PROCS[t] = null;
+            if (p == null) continue;
+            try { long left = deadline - System.currentTimeMillis();
+                if (left > 0) p.waitFor(left, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+            if (p.isAlive()) p.destroyForcibly();
+        }
+        cleanupStaleTabs();
+    }
+    static boolean acquireInstanceLock() {
+        try {
+            HOME.mkdirs();
+            lockChannel = FileChannel.open(new File(HOME, "instance.lock").toPath(),
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+            instanceLock = lockChannel.tryLock();
+            return instanceLock != null;
+        } catch (Exception e) { return true; }
+    }
+
     static Process launchTab(int tab, String jarPath) throws Exception {
         File tabHome = new File(HOME, "tab" + tab); tabHome.mkdirs();
+        // Sesi lama tab ini dibersihkan dulu agar tidak menabrak sesi baru.
+        if (PROCS[tab] != null && PROCS[tab].isAlive()) stopTab(tab); else cleanupStaleTab(tab);
+        new File(tabHome, "input.txt").delete();
+        new File(tabHome, "preview.jpg").delete();
+        new File(tabHome, "preview.tmp.jpg").delete();
         ensureDeviceConfig(tabHome, tab);
+        String token = UUID.randomUUID().toString();
+        Files.write(new File(tabHome, "session.id").toPath(), token.getBytes("UTF-8"));
         List<String> cmd = new ArrayList<>(Arrays.asList(
             new File(System.getProperty("java.home"), "bin/java").getPath(),
             "-Duser.home=" + tabHome.getAbsolutePath()));
@@ -65,11 +162,14 @@ public class MultiJ2ME {
         }
         String cp = System.getProperty("java.class.path") + File.pathSeparator + emulatorJar().getAbsolutePath();
         cmd.add("-cp"); cmd.add(cp); cmd.add("TabRunner");
-        cmd.add(jarPath); cmd.add(tabHome.getAbsolutePath());
+        cmd.add(jarPath); cmd.add(tabHome.getAbsolutePath()); cmd.add(token); cmd.add(String.valueOf(ownPid()));
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         pb.redirectOutput(new File(tabHome, "log.txt"));
-        return pb.start();
+        Process proc = pb.start();
+        try { Files.write(new File(tabHome, "tabrunner.pid").toPath(),
+            String.valueOf(pidOf(proc)).getBytes("UTF-8")); } catch (Exception ignored) {}
+        return proc;
     }
 
     static long pidOf(Process p) {
@@ -102,6 +202,13 @@ public class MultiJ2ME {
             }
             return;
         }
+        if (!acquireInstanceLock()) {
+            JOptionPane.showMessageDialog(null, "MultiJ2ME sudah berjalan. Tutup jendela yang lama dulu.",
+                "MultiJ2ME", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        cleanupStaleTabs(); // sisa proses tab dari sesi sebelumnya
+        Runtime.getRuntime().addShutdownHook(new Thread(MultiJ2ME::shutdownAll));
         SwingUtilities.invokeLater(MultiJ2ME::ui);
     }
 
@@ -178,7 +285,12 @@ public class MultiJ2ME {
 
     static void ui() {
         frame = new JFrame("MultiJ2ME — Multitask J2ME (Linux)");
-        frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        frame.addWindowListener(new WindowAdapter() {
+            public void windowClosing(WindowEvent e) {
+                new Thread(() -> { shutdownAll(); frame.dispose(); System.exit(0); }).start();
+            }
+        });
         frame.setSize(980, 760);
         JPanel root = new JPanel(new BorderLayout());
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT));
@@ -260,7 +372,7 @@ public class MultiJ2ME {
             JButton back = new JButton("← Semua tab");
             back.addActionListener(e -> { controlTab = 0; rebuild(); });
             JButton stop = new JButton("Tutup tab");
-            stop.addActionListener(e -> { if (PROCS[t] != null) PROCS[t].destroy(); controlTab = 0; rebuild(); });
+            stop.addActionListener(e -> { stopTab(t); controlTab = 0; rebuild(); });
             top.add(back); top.add(new JLabel("Tab " + t + " — " + name)); top.add(stop);
             top.add(new JLabel("klik canvas lalu pakai keyboard/mouse"));
             center.add(top, BorderLayout.NORTH);
@@ -298,9 +410,9 @@ public class MultiJ2ME {
                     open.addActionListener(e -> openControl(t));
                     JButton stop = new JButton("Tutup tab");
                     stop.setEnabled(alive);
-                    stop.addActionListener(e -> { if (PROCS[t] != null) PROCS[t].destroy(); rebuild(); });
+                    stop.addActionListener(e -> { stopTab(t); rebuild(); });
                     JButton del = new JButton("Hapus");
-                    del.addActionListener(e -> { CFG.remove("tab_name_" + t); CFG.remove("tab_path_" + t); save(); rebuild(); });
+                    del.addActionListener(e -> { stopTab(t); CFG.remove("tab_name_" + t); CFG.remove("tab_path_" + t); save(); rebuild(); });
                     row.add(open); row.add(stop); row.add(del);
                 }
                 card.add(row, BorderLayout.SOUTH);
@@ -318,6 +430,7 @@ public class MultiJ2ME {
         fc.setFileFilter(new javax.swing.filechooser.FileNameExtensionFilter("MIDlet JAR", "jar", "jad"));
         if (fc.showOpenDialog(center) == JFileChooser.APPROVE_OPTION) {
             File jar = fc.getSelectedFile();
+            stopTab(tab);
             CFG.setProperty("tab_name_" + tab, jar.getName());
             CFG.setProperty("tab_path_" + tab, jar.getAbsolutePath());
             save();

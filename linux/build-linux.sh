@@ -12,7 +12,7 @@ DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
 # Pindah ke folder script dulu: bila folder kerja terminal sudah terhapus,
 # JVM gagal inisialisasi (getcwd) bila mewarisi folder yang hilang itu.
 cd "$DIR" 2>/dev/null || cd /tmp || exit 1
-exec java -Dmultij2me.emulator="$DIR/microemulator.jar" -cp "$DIR/classes" MultiJ2ME "$@"
+exec java -Xms32m -Xmx256m -XX:+UseSerialGC -Dmultij2me.emulator="$DIR/microemulator.jar" -cp "$DIR/classes" MultiJ2ME "$@"
 EOS
 chmod +x dist/MultiJ2ME-linux/run.sh
 tar czf dist/MultiJ2ME-linux.tar.gz -C dist MultiJ2ME-linux

@@ -19,6 +19,12 @@ public class MultiJ2ME {
     static final Properties CFG = new Properties();
     static final Process[] PROCS = new Process[MAX_TABS + 1];
     static JLabel stats; static boolean grid;
+    static final BufferedWriter[] INPUT_WRITERS = new BufferedWriter[MAX_TABS + 1];
+    static final java.util.concurrent.ExecutorService DECODE =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "preview-decode"); t.setDaemon(true); return t;
+        });
+    static int gridCursor;
     static volatile boolean shuttingDown;
     static FileChannel lockChannel; static FileLock instanceLock;
 
@@ -106,7 +112,12 @@ public class MultiJ2ME {
         try { if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) { p.destroyForcibly(); p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS); } }
         catch (Exception ignored) {}
     }
+    static void closeInput(int tab) {
+        try { if (INPUT_WRITERS[tab] != null) INPUT_WRITERS[tab].close(); } catch (Exception ignored) {}
+        INPUT_WRITERS[tab] = null;
+    }
     static void stopTab(int tab) {
+        closeInput(tab);
         // Hapus token sesi dulu: proses tab yang lolos akan keluar sendiri.
         new File(new File(HOME, "tab" + tab), "session.id").delete();
         Process p = PROCS[tab]; PROCS[tab] = null;
@@ -145,6 +156,7 @@ public class MultiJ2ME {
         File tabHome = new File(HOME, "tab" + tab); tabHome.mkdirs();
         // Sesi lama tab ini dibersihkan dulu agar tidak menabrak sesi baru.
         if (PROCS[tab] != null && PROCS[tab].isAlive()) stopTab(tab); else cleanupStaleTab(tab);
+        closeInput(tab);
         new File(tabHome, "input.txt").delete();
         new File(tabHome, "preview.jpg").delete();
         new File(tabHome, "preview.tmp.jpg").delete();
@@ -221,7 +233,7 @@ public class MultiJ2ME {
 
     /** Panel canvas game tertanam: menggambar frame tab, meneruskan mouse/keyboard. */
     static class GamePanel extends JPanel {
-        final int tab; BufferedImage img; long mtime;
+        final int tab; volatile BufferedImage img; long mtime; volatile boolean loading;
         GamePanel(int tab, boolean control) {
             this.tab = tab;
             setBackground(Color.BLACK);
@@ -236,8 +248,12 @@ public class MultiJ2ME {
                 }
             });
             addMouseMotionListener(new MouseMotionAdapter() {
-                public void mouseDragged(MouseEvent e) { if (controlTab == tab) sendMouse(e); }
-                public void mouseMoved(MouseEvent e) { if (controlTab == tab) sendMouse(e); }
+                long lastDrag;
+                public void mouseDragged(MouseEvent e) {
+                    long now = System.currentTimeMillis();
+                    if (controlTab == tab && now - lastDrag >= 33) { lastDrag = now; sendMouse(e); }
+                }
+                // mouseMoved tidak dikirim: banjir event bikin input antre/lag.
             });
             addKeyListener(new KeyAdapter() {
                 public void keyPressed(KeyEvent e) { sendKey(e); }
@@ -258,12 +274,20 @@ public class MultiJ2ME {
             e.consume();
         }
         void refresh() {
-            File f = new File(new File(HOME, "tab" + tab), "preview.jpg");
-            if (!f.exists() || f.lastModified() == mtime) return;
-            try {
-                BufferedImage bi = ImageIO.read(f);
-                if (bi != null) { img = bi; mtime = f.lastModified(); repaint(); }
-            } catch (Exception ignored) {}
+            final File f = new File(new File(HOME, "tab" + tab), "preview.jpg");
+            final long mt = f.lastModified();
+            if (!f.exists() || mt == mtime || loading) return;
+            loading = true;
+            // Decode JPEG di thread latar, bukan EDT: UI/input tidak tersendat.
+            DECODE.execute(() -> {
+                try {
+                    final BufferedImage bi = ImageIO.read(f);
+                    if (bi != null) SwingUtilities.invokeLater(() -> {
+                        img = bi; mtime = mt; repaint();
+                    });
+                } catch (Exception ignored) {}
+                loading = false;
+            });
         }
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
@@ -277,10 +301,18 @@ public class MultiJ2ME {
 
     static void sendInput(int tab, String line) {
         try {
-            File dir = new File(HOME, "tab" + tab); dir.mkdirs();
-            Files.write(new File(dir, "input.txt").toPath(), (line + "\n").getBytes("UTF-8"),
-                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
-        } catch (Exception ignored) {}
+            if (INPUT_WRITERS[tab] == null) {
+                File dir = new File(HOME, "tab" + tab); dir.mkdirs();
+                INPUT_WRITERS[tab] = new BufferedWriter(new OutputStreamWriter(
+                    new FileOutputStream(new File(dir, "input.txt"), true), "UTF-8"));
+            }
+            INPUT_WRITERS[tab].write(line); INPUT_WRITERS[tab].newLine();
+            INPUT_WRITERS[tab].flush(); // langsung, tanpa buka/tutup file tiap event
+        } catch (Exception ignored) { closeInput(tab); }
+    }
+    static void writeActive() {
+        try { HOME.mkdirs(); Files.write(new File(HOME, "active.txt").toPath(),
+            String.valueOf(controlTab).getBytes("UTF-8")); } catch (Exception ignored) {}
     }
 
     static void ui() {
@@ -339,12 +371,16 @@ public class MultiJ2ME {
             rebuild();
         }
         new javax.swing.Timer(2000, e -> updateStats()).start();
-        new javax.swing.Timer(250, e -> refreshFrames()).start();
+        new javax.swing.Timer(50, e -> refreshFrames()).start();
     }
 
     static void refreshFrames() {
-        if (controlPanel != null) controlPanel.refresh();
-        for (int t = 1; t <= MAX_TABS; t++) if (GRID_PANELS[t] != null) GRID_PANELS[t].refresh();
+        if (controlPanel != null) { controlPanel.refresh(); return; }
+        // Grid: giliran 3 panel per tick agar decode tidak menumpuk sekaligus.
+        for (int n = 0; n < 3; n++) {
+            gridCursor = gridCursor % MAX_TABS + 1;
+            if (GRID_PANELS[gridCursor] != null) GRID_PANELS[gridCursor].refresh();
+        }
     }
 
     static void openControl(int tab) {
@@ -362,6 +398,7 @@ public class MultiJ2ME {
     }
 
     static void rebuild() {
+        writeActive();
         center.removeAll();
         controlPanel = null;
         for (int t = 1; t <= MAX_TABS; t++) GRID_PANELS[t] = null;

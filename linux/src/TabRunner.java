@@ -18,10 +18,16 @@ public class TabRunner {
     static long inputOffset;
     static boolean scaled;
     static String sessionToken; static long parentPid = -1;
+    static int myTab; static int activeTab = -1;
+    static long lastCapture, lastSessionCheck, lastActiveRead, lastHash = Long.MIN_VALUE;
+    static boolean lastFull;
+    static BufferedImage imgFull, imgSmall;
+    static ImageWriter jpgWriter; static ImageWriteParam jpgParam;
 
     public static void main(String[] args) throws Exception {
         final String jar = args[0];
         tabHome = new File(args[1]);
+        try { myTab = Integer.parseInt(tabHome.getName().replace("tab", "")); } catch (Exception ignored) {}
         if (args.length > 2) sessionToken = args[2];
         if (args.length > 3) try { parentPid = Long.parseLong(args[3]); } catch (Exception ignored) {}
         new File(tabHome, "input.txt").delete();
@@ -40,9 +46,13 @@ public class TabRunner {
         });
         t.setDaemon(true); t.start();
         while (true) {
-            Thread.sleep(150);
-            if (!sessionValid()) System.exit(0); // induk mati / sesi diganti: jangan jadi proses sisa
-            try { tick(); } catch (Exception ignored) {}
+            Thread.sleep(16); // input dipoll rapat agar klik/ketik langsung terasa
+            long now = System.currentTimeMillis();
+            if (now - lastSessionCheck >= 1000) {
+                lastSessionCheck = now;
+                if (!sessionValid()) System.exit(0); // induk mati / sesi diganti
+            }
+            try { tick(now); } catch (Exception ignored) {}
         }
     }
 
@@ -120,27 +130,54 @@ public class TabRunner {
         scaled = true;
     }
 
-    static void capture(Frame f) throws Exception {
+    /** Tab aktif (kontrol) di jendela utama, dibaca dari active.txt (cache 500ms). */
+    static int activeTab(long now) {
+        if (now - lastActiveRead < 500) return activeTab;
+        lastActiveRead = now;
+        try {
+            File f = new File(tabHome.getParentFile(), "active.txt");
+            activeTab = Integer.parseInt(new String(Files.readAllBytes(f.toPath()), "UTF-8").trim());
+        } catch (Exception ignored) { activeTab = 0; }
+        return activeTab;
+    }
+
+    static void capture(Frame f, boolean full) throws Exception {
         final Component dev = deviceComponent(f);
         if (dev == null) return;
-        final BufferedImage img = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
+        final int w = full ? W : W / 2, h = full ? H : H / 2;
+        BufferedImage img = full ? imgFull : imgSmall;
+        if (img == null) {
+            img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+            if (full) imgFull = img; else imgSmall = img;
+        }
+        final BufferedImage target = img;
         SwingUtilities.invokeAndWait(new Runnable() {
             public void run() {
                 if (dev.getWidth() != W || dev.getHeight() != H) dev.setSize(W, H);
-                Graphics2D g = img.createGraphics();
-                g.setColor(Color.BLACK); g.fillRect(0, 0, W, H);
+                Graphics2D g = target.createGraphics();
+                g.setColor(Color.BLACK); g.fillRect(0, 0, w, h);
+                if (!full) g.scale(0.5, 0.5);
                 dev.paint(g); g.dispose();
             }
         });
+        // Frame tidak berubah: lewati encode JPEG + tulis file (hemat CPU/disk).
+        long hash = 1469598103934665603L;
+        for (int y = 0; y < h; y += 6) for (int x = 0; x < w; x += 6) {
+            hash ^= target.getRGB(x, y); hash *= 1099511628211L;
+        }
+        if (hash == lastHash && full == lastFull) return;
+        lastHash = hash; lastFull = full;
+        if (jpgWriter == null) {
+            jpgWriter = ImageIO.getImageWritersByFormatName("jpg").next();
+            jpgParam = jpgWriter.getDefaultWriteParam();
+            jpgParam.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+            jpgParam.setCompressionQuality(0.55f);
+        }
         File tmp = new File(tabHome, "preview.tmp.jpg");
-        ImageWriter writer = ImageIO.getImageWritersByFormatName("jpg").next();
-        ImageWriteParam param = writer.getDefaultWriteParam();
-        param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-        param.setCompressionQuality(0.75f);
-        ImageOutputStream ios = ImageIO.createImageOutputStream(tmp);
-        writer.setOutput(ios);
-        writer.write(null, new IIOImage(img, null, null), param);
-        ios.close(); writer.dispose();
+        ImageOutputStream ios = new javax.imageio.stream.FileImageOutputStream(tmp);
+        jpgWriter.setOutput(ios);
+        jpgWriter.write(null, new IIOImage(target, null, null), jpgParam);
+        ios.close();
         File dst = new File(tabHome, "preview.jpg");
         if (!tmp.renameTo(dst)) { dst.delete(); tmp.renameTo(dst); }
     }
@@ -283,11 +320,18 @@ public class TabRunner {
         return null;
     }
 
-    static void tick() throws Exception {
+    static void tick(long now) throws Exception {
         Frame f = gameFrame();
         if (f == null) return;
         if (!scaled || f.isVisible()) applyScale(f);
         pollInput(f);
-        capture(f);
+        // Pratinjau adaptif: tab kontrol 20fps penuh, grid 2fps kecil,
+        // tab lain saat satu tab dikontrol 1x/3dtk kecil (tidak terlihat).
+        int act = activeTab(now);
+        long interval = act == myTab ? 50 : act == 0 ? 500 : 3000;
+        if (now - lastCapture >= interval) {
+            lastCapture = now;
+            capture(f, act == myTab);
+        }
     }
 }

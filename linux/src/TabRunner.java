@@ -272,8 +272,20 @@ public class TabRunner {
                         int code = Integer.parseInt(p[2]);
                         char ch = p.length > 3 ? (char) Integer.parseInt(p[3]) : KeyEvent.CHAR_UNDEFINED;
                         int mods = p.length > 4 ? Integer.parseInt(p[4]) : 0;
-                        if (!handleTextKey(dev, type, code, ch, mods))
+                        if (!handleTextKey(dev, type, code, ch, mods)) {
+                            // Di luar editor teks WASD = panah (jalan); tahan =
+                            // keyPressed berulang dari OS, lepas = keyReleased.
+                            // Di editor teks handleTextKey sudah menangani WASD
+                            // sebagai huruf, jadi tidak sampai sini.
+                            int mapped = mapWasd(type, code, ch, mods);
+                            if (mapped == -2) return; // keyTyped WASD: abaikan
+                            if (mapped > 0) {
+                                if (Boolean.getBoolean("multij2me.debug"))
+                                    System.err.println("WASD type=" + type + " code=" + code + " -> arrow=" + mapped);
+                                code = mapped; ch = KeyEvent.CHAR_UNDEFINED;
+                            }
                             dev.dispatchEvent(new KeyEvent(dev, type, now, mods, code, ch));
+                        }
                     } else if (p[0].equals("M")) {
                         int type = Integer.parseInt(p[1]);
                         int x = (int) (Double.parseDouble(p[2]) * W);
@@ -289,6 +301,25 @@ public class TabRunner {
                 } catch (Exception ignored) {}
             }
         });
+    }
+
+    /** WASD -> tombol panah. Return kode panah, -2 untuk keyTyped WASD
+     *  (diabaikan agar tidak dobel), 0 bila bukan WASD. Ctrl/Alt/Meta+WASD
+     *  tidak dipetakan. */
+    static int mapWasd(int type, int code, char ch, int mods) {
+        if ((mods & (InputEvent.CTRL_DOWN_MASK | InputEvent.ALT_DOWN_MASK
+                | InputEvent.META_DOWN_MASK)) != 0) return 0;
+        if (type == KeyEvent.KEY_TYPED) {
+            char c = Character.toLowerCase(ch);
+            return (c == 'w' || c == 'a' || c == 's' || c == 'd') ? -2 : 0;
+        }
+        switch (code) {
+            case KeyEvent.VK_W: return KeyEvent.VK_UP;
+            case KeyEvent.VK_A: return KeyEvent.VK_LEFT;
+            case KeyEvent.VK_S: return KeyEvent.VK_DOWN;
+            case KeyEvent.VK_D: return KeyEvent.VK_RIGHT;
+            default: return 0;
+        }
     }
 
     /** Editor teks game (login dll): huruf/angka/backspace langsung ke teks.

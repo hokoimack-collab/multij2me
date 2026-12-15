@@ -183,6 +183,7 @@ public class MultiJ2ME {
             new File(System.getProperty("java.home"), "bin/java").getPath(),
             "-Xms32m", "-Xmx256m", "-XX:+UseSerialGC",
             "-Duser.home=" + tabHome.getAbsolutePath()));
+        if (Boolean.getBoolean("multij2me.debug")) cmd.add("-Dmultij2me.debug=true");
         String ph = CFG.getProperty("proxy_host", "");
         if (!ph.isEmpty()) {
             cmd.add("-Dhttp.proxyHost=" + ph); cmd.add("-Dhttps.proxyHost=" + ph);

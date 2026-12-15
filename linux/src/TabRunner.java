@@ -146,7 +146,9 @@ public class TabRunner {
                             int type = Integer.parseInt(p[1]);
                             int code = Integer.parseInt(p[2]);
                             char ch = p.length > 3 ? (char) Integer.parseInt(p[3]) : KeyEvent.CHAR_UNDEFINED;
-                            dev.dispatchEvent(new KeyEvent(dev, type, now, 0, code, ch));
+                            int mods = p.length > 4 ? Integer.parseInt(p[4]) : 0;
+                            if (!handleTextKey(dev, type, code, ch, mods))
+                                dev.dispatchEvent(new KeyEvent(dev, type, now, mods, code, ch));
                         } else if (p[0].equals("M")) {
                             int type = Integer.parseInt(p[1]);
                             int x = (int) (Double.parseDouble(p[2]) * W);
@@ -163,6 +165,89 @@ public class TabRunner {
                 }
             }
         });
+    }
+
+    /** Editor teks game (login dll): huruf/angka/backspace langsung ke teks.
+     *  Lewat pemetaan keypad MicroEmulator angka masuk mode multi-tap dan
+     *  ketikan berikutnya macet, jadi jalur itu dilewati saat editor aktif.
+     *  Return true bila tombol sudah ditangani di sini. */
+    static boolean handleTextKey(Component dev, int type, int code, char ch, int mods) {
+        try {
+            Class<?> factory = Class.forName("org.microemu.device.DeviceFactory");
+            Object device = factory.getMethod("getDevice").invoke(null);
+            if (device == null) return false;
+            Object input = device.getClass().getMethod("getInputMethod").invoke(device);
+            Field lf = null;
+            for (Class<?> c = input.getClass(); c != null && lf == null; c = c.getSuperclass()) {
+                try { lf = c.getDeclaredField("inputMethodListener"); } catch (NoSuchFieldException ignored) {}
+            }
+            if (lf == null) return false;
+            lf.setAccessible(true);
+            Object listener = lf.get(input);
+            if (listener == null) return false; // bukan editor teks: jalur biasa
+            boolean ctrl = (mods & InputEvent.CTRL_DOWN_MASK) != 0;
+            if (code == KeyEvent.VK_BACK_SPACE || code == KeyEvent.VK_DELETE) {
+                if (type == KeyEvent.KEY_PRESSED) deleteText(listener, code == KeyEvent.VK_DELETE);
+                return true;
+            }
+            if (!ctrl && ch >= 32 && ch != 127 && ch != KeyEvent.CHAR_UNDEFINED) {
+                if (type == KeyEvent.KEY_PRESSED)
+                    input.getClass().getMethod("clipboardPaste", String.class)
+                        .invoke(input, String.valueOf(ch));
+                return true;
+            }
+            if (code == KeyEvent.VK_ENTER) {
+                // Enter = tombol OK (softkey tengah) di editor teks.
+                if (type == KeyEvent.KEY_PRESSED) clickSoftButton(dev, device);
+                return true;
+            }
+            return false; // panah/softkey tetap jalur biasa
+        } catch (Exception e) { e.printStackTrace(); return false; }
+    }
+
+    static void clickSoftButton(Component dev, Object device) throws Exception {
+        java.util.Vector<?> soft = (java.util.Vector<?>)
+            device.getClass().getMethod("getSoftButtons").invoke(device);
+        if (soft == null || soft.isEmpty()) return;
+        // Tombol OK = softkey lebar paling kanan (Cancel di kiri).
+        Object btn = null; int bestX = -1;
+        for (Object b : soft) {
+            Object r = b.getClass().getMethod("getPaintable").invoke(b);
+            int w = r.getClass().getField("width").getInt(r);
+            int x = r.getClass().getField("x").getInt(r);
+            if (w > 20 && x > bestX) { bestX = x; btn = b; }
+        }
+        if (btn == null) btn = soft.get(soft.size() - 1);
+        Object rect = btn.getClass().getMethod("getPaintable").invoke(btn);
+        Class<?> rc = rect.getClass();
+        int x = rc.getField("x").getInt(rect) + rc.getField("width").getInt(rect) / 2;
+        int y = rc.getField("y").getInt(rect) + rc.getField("height").getInt(rect) / 2;
+        Component target = dev instanceof Container ? displayComponent((Container) dev) : null;
+        if (target == null) target = dev;
+        Point off = SwingUtilities.convertPoint(dev, x, y, target);
+        long now = System.currentTimeMillis();
+        target.dispatchEvent(new MouseEvent(target, MouseEvent.MOUSE_PRESSED, now,
+            InputEvent.BUTTON1_DOWN_MASK, off.x, off.y, 1, false, MouseEvent.BUTTON1));
+        target.dispatchEvent(new MouseEvent(target, MouseEvent.MOUSE_RELEASED, now,
+            InputEvent.BUTTON1_DOWN_MASK, off.x, off.y, 1, false, MouseEvent.BUTTON1));
+        target.dispatchEvent(new MouseEvent(target, MouseEvent.MOUSE_CLICKED, now,
+            InputEvent.BUTTON1_DOWN_MASK, off.x, off.y, 1, false, MouseEvent.BUTTON1));
+    }
+
+    static void deleteText(Object listener, boolean forward) throws Exception {
+        Class<?> lc = Class.forName("org.microemu.device.InputMethodListener");
+        String text = (String) lc.getMethod("getText").invoke(listener);
+        int caret = (Integer) lc.getMethod("getCaretPosition").invoke(listener);
+        if (text == null) return;
+        int del = forward ? caret : caret - 1;
+        if (del < 0 || del >= text.length()) return;
+        String nt = text.substring(0, del) + text.substring(del + 1);
+        int nc = forward ? caret : caret - 1;
+        Class<?> ev = Class.forName("org.microemu.device.InputMethodEvent");
+        Object e = ev.getConstructor(int.class, int.class, String.class).newInstance(2, nc, nt);
+        lc.getMethod("inputMethodTextChanged", ev).invoke(listener, e);
+        Object e2 = ev.getConstructor(int.class, int.class, String.class).newInstance(1, nc, nt);
+        lc.getMethod("caretPositionChanged", ev).invoke(listener, e2);
     }
 
     static Component displayComponent(Container c) {

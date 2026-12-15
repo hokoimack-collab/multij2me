@@ -119,6 +119,7 @@ public class MultiJ2ME {
             this.tab = tab;
             setBackground(Color.BLACK);
             setFocusable(control);
+            setFocusTraversalKeysEnabled(false);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             addMouseListener(new MouseAdapter() {
                 public void mousePressed(MouseEvent e) { requestFocusInWindow(); sendMouse(e); }
@@ -145,7 +146,8 @@ public class MultiJ2ME {
         }
         void sendKey(KeyEvent e) {
             if (PROCS[tab] == null || !PROCS[tab].isAlive()) return;
-            sendInput(tab, "K " + e.getID() + " " + e.getKeyCode() + " " + (int) e.getKeyChar());
+            sendInput(tab, "K " + e.getID() + " " + e.getKeyCode() + " " + (int) e.getKeyChar()
+                + " " + e.getModifiersEx());
             e.consume();
         }
         void refresh() {
@@ -204,6 +206,18 @@ public class MultiJ2ME {
         center = new JPanel(new BorderLayout());
         root.add(center, BorderLayout.CENTER);
         frame.setContentPane(root); frame.setVisible(true);
+        // Keyboard selalu masuk canvas tab aktif walau fokus sedang di tombol:
+        // tanpa ini ketikan hilang bila pengguna belum klik canvas.
+        KeyboardFocusManager.getCurrentKeyboardFocusManager().addKeyEventDispatcher(e -> {
+            if (controlTab > 0 && controlPanel != null
+                    && KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusedWindow() == frame
+                    && !(e.getComponent() instanceof JTextField)
+                    && !(e.getComponent() instanceof JTextArea)) {
+                controlPanel.sendKey(e);
+                return true;
+            }
+            return false;
+        });
         rebuild();
         if (Boolean.getBoolean("multij2me.autostart")) {
             for (int t = 1; t <= MAX_TABS; t++) {
@@ -229,7 +243,10 @@ public class MultiJ2ME {
         } catch (Exception ex) { JOptionPane.showMessageDialog(center, ex.toString()); return; }
         controlTab = tab;
         rebuild();
-        if (controlPanel != null) controlPanel.requestFocusInWindow();
+        SwingUtilities.invokeLater(() -> {
+            frame.toFront(); frame.requestFocus();
+            if (controlPanel != null) controlPanel.requestFocusInWindow();
+        });
     }
 
     static void rebuild() {

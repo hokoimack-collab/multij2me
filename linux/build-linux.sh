@@ -7,7 +7,11 @@ cp linux/microemulator.jar dist/MultiJ2ME-linux/
 cp linux/README-linux.txt dist/MultiJ2ME-linux/ 2>/dev/null || true
 cat > dist/MultiJ2ME-linux/run.sh <<'EOS'
 #!/bin/bash
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+[ -z "$DIR" ] && DIR="$(dirname "$0")"
+# Pindah ke folder script dulu: bila folder kerja terminal sudah terhapus,
+# JVM gagal inisialisasi (getcwd) bila mewarisi folder yang hilang itu.
+cd "$DIR" 2>/dev/null || cd /tmp || exit 1
 exec java -Dmultij2me.emulator="$DIR/microemulator.jar" -cp "$DIR/classes" MultiJ2ME "$@"
 EOS
 chmod +x dist/MultiJ2ME-linux/run.sh

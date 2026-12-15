@@ -2,7 +2,8 @@ import javax.swing.*;
 import java.awt.*;
 import java.awt.event.*;
 import java.awt.image.BufferedImage;
-import javax.imageio.ImageIO;
+import java.net.*;
+import java.nio.*;
 import java.io.*;
 import java.nio.file.*;
 import java.nio.channels.*;
@@ -19,13 +20,13 @@ public class MultiJ2ME {
     static final Properties CFG = new Properties();
     static final Process[] PROCS = new Process[MAX_TABS + 1];
     static JLabel stats; static boolean grid;
-    static final BufferedWriter[] INPUT_WRITERS = new BufferedWriter[MAX_TABS + 1];
-    static final java.util.concurrent.ExecutorService DECODE =
-        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "preview-decode"); t.setDaemon(true); return t;
-        });
-    static int gridCursor;
+    static final ByteBuffer[] INPUT_BUFS = new ByteBuffer[MAX_TABS + 1];
+    static final int[] INPUT_POS = new int[MAX_TABS + 1];
     static volatile boolean shuttingDown;
+    static final boolean[] DESIRED = new boolean[MAX_TABS + 1];
+    static final int[] RESTARTS = new int[MAX_TABS + 1];
+    static final long[] LAST_RESTART = new long[MAX_TABS + 1];
+    static boolean previewPaused;
     static FileChannel lockChannel; static FileLock instanceLock;
 
     static File cfgFile() { return new File(HOME, "config.properties"); }
@@ -112,11 +113,23 @@ public class MultiJ2ME {
         try { if (!p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) { p.destroyForcibly(); p.waitFor(2, java.util.concurrent.TimeUnit.SECONDS); } }
         catch (Exception ignored) {}
     }
-    static void closeInput(int tab) {
-        try { if (INPUT_WRITERS[tab] != null) INPUT_WRITERS[tab].close(); } catch (Exception ignored) {}
-        INPUT_WRITERS[tab] = null;
+    static void closeInput(int tab) { INPUT_BUFS[tab] = null; INPUT_POS[tab] = 0; }
+    /** Siapkan mmap ring input.bin sebelum tab jalan. */
+    static void openInput(int tab) {
+        try {
+            File dir = new File(HOME, "tab" + tab); dir.mkdirs();
+            File f = new File(dir, "input.bin");
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "rw");
+            raf.setLength(65552);
+            MappedByteBuffer mb = raf.getChannel().map(
+                java.nio.channels.FileChannel.MapMode.READ_WRITE, 0, raf.length());
+            mb.order(ByteOrder.nativeOrder());
+            mb.putInt(0, 0);
+            INPUT_BUFS[tab] = mb; INPUT_POS[tab] = 0;
+        } catch (Exception ignored) {}
     }
     static void stopTab(int tab) {
+        DESIRED[tab] = false; // tutup manual: watchdog tidak menghidupkan lagi
         closeInput(tab);
         // Hapus token sesi dulu: proses tab yang lolos akan keluar sendiri.
         new File(new File(HOME, "tab" + tab), "session.id").delete();
@@ -158,13 +171,17 @@ public class MultiJ2ME {
         if (PROCS[tab] != null && PROCS[tab].isAlive()) stopTab(tab); else cleanupStaleTab(tab);
         closeInput(tab);
         new File(tabHome, "input.txt").delete();
+        new File(tabHome, "input.bin").delete();
         new File(tabHome, "preview.jpg").delete();
         new File(tabHome, "preview.tmp.jpg").delete();
+        new File(tabHome, "frame.bin").delete();
+        new File(tabHome, "heartbeat.txt").delete();
         ensureDeviceConfig(tabHome, tab);
         String token = UUID.randomUUID().toString();
         Files.write(new File(tabHome, "session.id").toPath(), token.getBytes("UTF-8"));
         List<String> cmd = new ArrayList<>(Arrays.asList(
             new File(System.getProperty("java.home"), "bin/java").getPath(),
+            "-Xms32m", "-Xmx256m", "-XX:+UseSerialGC",
             "-Duser.home=" + tabHome.getAbsolutePath()));
         String ph = CFG.getProperty("proxy_host", "");
         if (!ph.isEmpty()) {
@@ -178,7 +195,9 @@ public class MultiJ2ME {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.redirectErrorStream(true);
         pb.redirectOutput(new File(tabHome, "log.txt"));
+        openInput(tab);
         Process proc = pb.start();
+        DESIRED[tab] = true;
         try { Files.write(new File(tabHome, "tabrunner.pid").toPath(),
             String.valueOf(pidOf(proc)).getBytes("UTF-8")); } catch (Exception ignored) {}
         return proc;
@@ -233,7 +252,8 @@ public class MultiJ2ME {
 
     /** Panel canvas game tertanam: menggambar frame tab, meneruskan mouse/keyboard. */
     static class GamePanel extends JPanel {
-        final int tab; volatile BufferedImage img; long mtime; volatile boolean loading;
+        final int tab; BufferedImage img; int lastSeq = -1;
+        java.nio.IntBuffer frameBuf;
         GamePanel(int tab, boolean control) {
             this.tab = tab;
             setBackground(Color.BLACK);
@@ -273,46 +293,102 @@ public class MultiJ2ME {
                 + " " + e.getModifiersEx());
             e.consume();
         }
+        /** Baca frame raw dari mmap frame.bin bila seq berubah: salin piksel
+         *  langsung, tanpa JPEG/decode. */
         void refresh() {
-            final File f = new File(new File(HOME, "tab" + tab), "preview.jpg");
-            final long mt = f.lastModified();
-            if (!f.exists() || mt == mtime || loading) return;
-            loading = true;
-            // Decode JPEG di thread latar, bukan EDT: UI/input tidak tersendat.
-            DECODE.execute(() -> {
-                try {
-                    final BufferedImage bi = ImageIO.read(f);
-                    if (bi != null) SwingUtilities.invokeLater(() -> {
-                        img = bi; mtime = mt; repaint();
-                    });
-                } catch (Exception ignored) {}
-                loading = false;
-            });
+            try {
+                if (frameBuf == null) {
+                    File f = new File(new File(HOME, "tab" + tab), "frame.bin");
+                    if (!f.exists() || f.length() < (2 + GAME_WIDTH * GAME_HEIGHT * 2) * 4L) return;
+                    java.io.RandomAccessFile raf = new java.io.RandomAccessFile(f, "r");
+                    MappedByteBuffer mb = raf.getChannel().map(
+                        java.nio.channels.FileChannel.MapMode.READ_ONLY, 0, raf.length());
+                    mb.order(ByteOrder.nativeOrder());
+                    frameBuf = mb.asIntBuffer();
+                }
+                int seq = frameBuf.get(0);
+                if (seq == lastSeq || seq == 0) return;
+                int slot = frameBuf.get(1);
+                if (img == null) img = new BufferedImage(GAME_WIDTH, GAME_HEIGHT, BufferedImage.TYPE_INT_RGB);
+                int[] px = ((java.awt.image.DataBufferInt) img.getRaster().getDataBuffer()).getData();
+                frameBuf.position(2 + slot * GAME_WIDTH * GAME_HEIGHT);
+                frameBuf.get(px, 0, px.length);
+                if (frameBuf.get(0) != seq) return; // frame berganti di tengah: tick berikut
+                lastSeq = seq;
+                repaint();
+            } catch (Exception ignored) { frameBuf = null; }
         }
         protected void paintComponent(Graphics g) {
             super.paintComponent(g);
-            if (img != null) g.drawImage(img, 0, 0, getWidth(), getHeight(), null);
-            else {
+            if (img != null) {
+                Graphics2D g2 = (Graphics2D) g;
+                // Nearest-neighbor: scaling 2x murah, tanpa bilinear berat.
+                g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION,
+                    RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
+                g2.drawImage(img, 0, 0, getWidth(), getHeight(), null);
+            } else {
                 g.setColor(Color.WHITE);
                 g.drawString(PROCS[tab] != null && PROCS[tab].isAlive() ? "memuat…" : "klik untuk jalankan", 12, 24);
             }
         }
     }
 
-    static void sendInput(int tab, String line) {
+    static synchronized void sendInput(int tab, String line) {
+        if (Boolean.getBoolean("multij2me.debug"))
+            System.err.println("input tab" + tab + " buf=" + (INPUT_BUFS[tab] != null) + " " + line);
         try {
-            if (INPUT_WRITERS[tab] == null) {
-                File dir = new File(HOME, "tab" + tab); dir.mkdirs();
-                INPUT_WRITERS[tab] = new BufferedWriter(new OutputStreamWriter(
-                    new FileOutputStream(new File(dir, "input.txt"), true), "UTF-8"));
+            if (INPUT_BUFS[tab] == null) openInput(tab);
+            byte[] b = (line + "\n").getBytes("UTF-8");
+            for (byte v : b) {
+                INPUT_BUFS[tab].put(16 + (INPUT_POS[tab] & 65535), v);
+                INPUT_POS[tab]++;
             }
-            INPUT_WRITERS[tab].write(line); INPUT_WRITERS[tab].newLine();
-            INPUT_WRITERS[tab].flush(); // langsung, tanpa buka/tutup file tiap event
+            INPUT_BUFS[tab].putInt(0, INPUT_POS[tab]); // pos terakhir: baris utuh
         } catch (Exception ignored) { closeInput(tab); }
     }
     static void writeActive() {
         try { HOME.mkdirs(); Files.write(new File(HOME, "active.txt").toPath(),
             String.valueOf(controlTab).getBytes("UTF-8")); } catch (Exception ignored) {}
+    }
+
+    /** Anti-disconnect: tab yang diinginkan tetap hidup. Proses crash/mati
+     *  atau EDT macet >45dtk dihidupkan ulang otomatis (sesi lama dibersihkan
+     *  launchTab, tidak menabrak). Tab latar tidak pernah ditidurkan. */
+    static void watchdog() {
+        if (shuttingDown) return;
+        long now = System.currentTimeMillis();
+        for (int t = 1; t <= MAX_TABS; t++) {
+            if (!DESIRED[t]) continue;
+            String path = CFG.getProperty("tab_path_" + t);
+            if (path == null) continue;
+            boolean alive = PROCS[t] != null && PROCS[t].isAlive();
+            boolean hung = false;
+            if (alive) {
+                try {
+                    File hb = new File(new File(HOME, "tab" + t), "heartbeat.txt");
+                    if (hb.exists() && now - hb.lastModified() > 45000) hung = true;
+                    else if (hb.exists()) {
+                        long edt = Long.parseLong(new String(Files.readAllBytes(hb.toPath()), "UTF-8").trim());
+                        if (now - edt > 45000 && now - LAST_RESTART[t] > 60000) hung = true;
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (alive && !hung) continue;
+            if (now - LAST_RESTART[t] < 5000) continue; // backoff anti restart-loop
+            if (RESTARTS[t] >= 20) { DESIRED[t] = false; continue; }
+            LAST_RESTART[t] = now; RESTARTS[t]++;
+            if (Boolean.getBoolean("multij2me.debug")) System.err.println("watchdog restart tab"+t+" alive="+alive+" hung="+hung);
+            final int tab = t;
+            Thread th = new Thread(() -> {
+                try {
+                    if (PROCS[tab] != null && PROCS[tab].isAlive()) stopProcess(PROCS[tab]);
+                    closeInput(tab);
+                    PROCS[tab] = launchTab(tab, path);
+                    SwingUtilities.invokeLater(() -> rebuild());
+                } catch (Exception ignored) {}
+            });
+            th.setDaemon(true); th.start();
+        }
     }
 
     static void ui() {
@@ -339,11 +415,12 @@ public class MultiJ2ME {
         });
         JButton proxy = new JButton("Proxy");
         proxy.addActionListener(e -> proxyDialog(frame));
-        JButton sleep = new JButton("Tidur: OFF");
+        JButton sleep = new JButton("Pratinjau grid: ON");
         sleep.addActionListener(e -> {
-            boolean on = sleep.getText().endsWith("OFF");
-            for (int i = 1; i <= MAX_TABS; i++) signal(PROCS[i], on ? "STOP" : "CONT");
-            sleep.setText("Tidur: " + (on ? "ON (render berhenti)" : "OFF"));
+            // Bukan SIGSTOP: proses/koneksi game tetap hidup, hanya
+            // pratinjau grid dijeda agar hemat CPU.
+            previewPaused = !previewPaused;
+            sleep.setText("Pratinjau grid: " + (previewPaused ? "OFF" : "ON"));
         });
         bar.add(mode); bar.add(catalog); bar.add(proxy); bar.add(sleep); bar.add(stats);
         root.add(bar, BorderLayout.NORTH);
@@ -371,16 +448,17 @@ public class MultiJ2ME {
             rebuild();
         }
         new javax.swing.Timer(2000, e -> updateStats()).start();
-        new javax.swing.Timer(50, e -> refreshFrames()).start();
+        new javax.swing.Timer(5000, e -> watchdog()).start();
+        new javax.swing.Timer(16, e -> refreshFrames()).start();
     }
 
+    static int gridTick;
     static void refreshFrames() {
         if (controlPanel != null) { controlPanel.refresh(); return; }
-        // Grid: giliran 3 panel per tick agar decode tidak menumpuk sekaligus.
-        for (int n = 0; n < 3; n++) {
-            gridCursor = gridCursor % MAX_TABS + 1;
-            if (GRID_PANELS[gridCursor] != null) GRID_PANELS[gridCursor].refresh();
-        }
+        // Grid: cek seq mmap tiap 256ms, salin hanya frame yang berubah.
+        if (previewPaused || ++gridTick % 16 != 0) return;
+        for (int t = 1; t <= MAX_TABS; t++)
+            if (GRID_PANELS[t] != null) GRID_PANELS[t].refresh();
     }
 
     static void openControl(int tab) {
